@@ -207,6 +207,17 @@ canvas#view:active { cursor: grabbing; }
 .pet-contract-actions button:disabled { opacity: .45; cursor: not-allowed; }
 .pet-contract-actions small { display: block; margin-top: 2px; color: #bfaed0; font-size: 6px; line-height: 1.3; }
 
+/* 墓园：命数用尽的居民与生命之心复苏 */
+.grave-card { margin-top: 5px; padding: 5px 6px; border: 1px solid rgba(180,138,214,.3); border-radius: 5px; background: rgba(34,26,38,.55); }
+.grave-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px; font-size: 8px; }
+.grave-head b { color: #d7b3ee; }
+.grave-head span { color: #a596ae; }
+.grave-meta { margin-top: 3px; font-size: 7px; line-height: 1.5; }
+.grave-card button { margin-top: 4px; width: 100%; padding: 4px 3px; border: 1px solid rgba(255,159,196,.4); border-radius: 4px; background: rgba(86,48,66,.5); color: #ffd9e6; font-size: 8px; cursor: pointer; }
+.grave-card button:hover:not(:disabled) { border-color: rgba(255,159,196,.8); color: #fff; }
+.grave-card button:disabled { opacity: .42; cursor: not-allowed; }
+.grave-card button small { display: block; margin-top: 2px; color: #cba7b8; font-size: 6px; }
+
 #log { max-height: 246px; overflow-y: auto; padding: 1px 3px 2px 0; scrollbar-width: thin; scrollbar-color: rgba(231,189,114,.25) transparent; }
 .speech-line {
   position: relative; margin: 0 9px 8px 0; padding: 8px 9px; border: 1px solid rgba(255,255,255,.055);
@@ -804,6 +815,16 @@ MIAO.CFG = {
   REVIVE_TIME: 8,
   REVIVE_HERB_COST: 1,
   REVIVE_RANGE: 1.8,
+  // 居民命数：累计倒下达到上限即彻底死亡，只有生命之心能把他从墓园换回来
+  death: {
+    limit: 5,              // 第 5 次倒下 = 彻底死亡
+    reviveDeaths: 4,       // 生命之心复苏后剩下的命数，再倒一次仍会彻底死亡
+    heartChance: 0.14,     // 击杀普通怪物掉落生命之心的概率
+    eliteChance: 0.34,     // 精英 / 怨灵 / 首领级怪物更高
+    heartCap: 9,           // 个人背包囤放上限，超过后不再掉落
+    graveLimit: 40,        // 墓园最多记录的居民
+    recoverDays: 0,        // 每 N 天恢复 1 条命；0 = 不恢复，严格累计 5 次即彻底死亡
+  },
   defenseKinds: ['turret', 'ballista', 'cannon', 'tesla'],
   combatParty: { minFighters: 3, bruteFighters: 4, radius: 8 },
   radio: { coverageRadius: 28, threatRadius: 22 },
@@ -968,6 +989,8 @@ MIAO.CFG = {
     herbal_tea: { type: 'medicine', hunger: 0.18, hp: 10, sanity: 0.12, cures: { viral_flu: 0.25, ulcer: 0.32, food_poisoning: 0.35 } },
     tame_capsule: { type: 'capsule' },
     contract_scroll: { type: 'contract' },
+    // 生命之心不是食物也不是药：只在墓园里用来换回彻底死亡的居民
+    life_heart: { type: 'relic' },
   },
   taming: { maxPets: 8, range: 2.6, followDistance: 2.1, catchupDistance: 9,
     bondMax: 100, bondPerSecond: 0.012, bondFeed: 12, xpPerLevel: 12, maxLevel: 5 },
@@ -1101,6 +1124,7 @@ MIAO.CFG = {
     dried_meat: '肉干', grilled_fish: '烤鱼', bandage: '绷带', salve: '药膏', elixir: '灵药',
     wood_plate: '木板', iron_gear: '齿轮', copper_wire: '铜线', repair_kit: '维修包', wrench: '扳手',
     antiviral: '抗病毒药剂', stomach_medicine: '胃药', herbal_tea: '养胃草药汤', tame_capsule: '驯服胶囊', contract_scroll: '契约卷轴',
+    life_heart: '生命之心',
   },
 
   objects: {
@@ -7716,6 +7740,9 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       if (this.age >= C.family.elderAge) labels.push('长者');
       else if (!this.isAdult()) labels.push(this.age < C.family.babyAge ? '婴儿' : '儿童');
       if (this.hp < this.maxHp * 0.35) labels.push('重伤');
+      const lives = ((C.death && C.death.limit) || 5) - (this.deaths || 0);
+      if (lives <= 1) labels.push('命悬一线');
+      else if (lives === 2) labels.push('命数将尽');
       if (this.hunger < 0.2) labels.push('饥饿');
       if (this.fatigue > 0.8) labels.push('疲惫');
       return labels;
@@ -8453,13 +8480,20 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     }
 
     die(cause) {
-      if (this.state === 'down') return;
+      if (this.state === 'down' || this.state === 'gone') return;
+      const limit = (C.death && C.death.limit) || 5;
+      this.deaths++;
+      this.deathStamp = (this.world && this.world.day) || 0;
+      // 命数用尽：不再倒地等复活，直接彻底死亡并进入墓园
+      if (this.deaths >= limit) {
+        this.perish(cause);
+        return;
+      }
       this.state = 'down';
       this.hp = 0;
       this.downT = C.REVIVE_TIME;
       this.deathPos = this.pos.slice();
       this.ghostSpawned = false;
-      this.deaths++;
       this.path = [];
       this.task = null;
       this.plan = null;
@@ -8474,6 +8508,25 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
         this.world.msgT = 4;
       }
       this.settleDecision(-1.2, false, { death: true });
+    }
+
+    // 命数用尽：从世界里彻底消失，只剩墓园里的一条记录，需要生命之心才能换回来
+    perish(cause) {
+      const w = this.world;
+      this.state = 'gone';
+      this.hp = 0;
+      this.downT = 0;
+      this.path = [];
+      this.task = null;
+      this.plan = null;
+      this.moving = false;
+      this.bubble = '';
+      this.tool = '';
+      this.atk = 1;
+      this.attackCd = 0;
+      this.specialCd = 0;
+      if (!this.hasFamilyInventory()) this.inventory = {};
+      if (w && typeof w.recordDeath === 'function') w.recordDeath(this, cause);
     }
 
     respawnSpot() {
@@ -8542,7 +8595,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       monster.hp -= actual;
       this.world.addEffect('hit', monster.pos, monster.pos, special ? '#ffd166' : '#ff9985', `-${actual}`, 0.65);
       if (monster.hp > 0) return false;
-      this.world.noteMonsterDefeated(monster);
+      this.world.noteMonsterDefeated(monster, this);
       MIAO.sfx.play('loot');
       const index = this.world.monsters.indexOf(monster);
       if (index >= 0) this.world.monsters.splice(index, 1);
@@ -12585,7 +12638,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     if (target.hp > 0) return true;
     target.hp = 0;
     if (world.monsters.includes(target)) {
-      world.noteMonsterDefeated(target);
+      world.noteMonsterDefeated(target, owner);
       world.monsters.splice(world.monsters.indexOf(target), 1);
     } else {
       world.animals.splice(world.animals.indexOf(target), 1);
@@ -14280,6 +14333,9 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       this.storySeen = {};
       this.corpses = [];
       this.nextCorpseId = 1;
+      // 墓园：命数用尽的居民留一条记录，可用生命之心换回来
+      this.graveyard = [];
+      this.nextGraveId = 1;
       this.lastCityMsg = 0;
       for (let cy = 0; cy < Math.ceil(C.MAPH / C.CHUNK); cy++) {
         for (let cx = 0; cx < Math.ceil(C.MAPW / C.CHUNK); cx++) this.ensureChunk(cx, cy, true, true);
@@ -14554,6 +14610,146 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       this.addEffect('burst', corpse.pos, corpse.pos, corpse.toxic ? '#8fd46a' : '#c8b89a', '', 0.6);
       return true;
     }
+    /* --------------------------- 墓园与生命之心 --------------------------- */
+    // 命数用尽的居民：从居民表移除、解除配偶与户籍，只留下一条可复苏的记录
+    recordDeath(villager, cause) {
+      if (!villager || villager.isPlayer) return null;
+      const cfg = C.death || {};
+      const record = {
+        id: this.nextGraveId++,
+        villagerId: villager.id,
+        name: String(villager.name || '无名者').slice(0, 24),
+        char: villager.char,
+        gender: villager.gender,
+        age: Math.max(0, Number(villager.age) || 0),
+        profession: villager.profession,
+        deaths: Math.max(1, Number(villager.deaths) || 1),
+        cause: String(cause || 'unknown').slice(0, 24),
+        day: this.day,
+        t: this.t,
+        pos: Array.isArray(villager.pos) ? villager.pos.slice() : [0, 0],
+        homeKey: villager.homeKey || '',
+        spouseId: villager.spouseId || 0,
+        tribeId: villager.tribeId || 0,
+        appearance: villager.appearance ? Object.assign({}, villager.appearance) : null,
+      };
+      const index = this.villagers.indexOf(villager);
+      if (index >= 0) this.villagers.splice(index, 1);
+      for (const other of this.villagers) {
+        if (other.spouseId === villager.id) {
+          other.spouseId = 0;
+          other.mood = Math.max(0, other.mood - 0.3);
+          other.sanity = Math.max(0, other.sanity - 0.15);
+        }
+      }
+      if (villager.spouseId) {
+        const spouse = this.villagers.find(other => other.id === villager.spouseId);
+        if (spouse) record.spouseId = spouse.id;
+      }
+      this.graveyard.push(record);
+      const cap = cfg.graveLimit || 40;
+      if (this.graveyard.length > cap) this.graveyard.splice(0, this.graveyard.length - cap);
+      this.addEffect('burst', record.pos, record.pos, '#b48ad6', '', 0.9);
+      this.msg = `${record.name}第 ${record.deaths} 次倒下，再也没能站起来`;
+      this.msgT = 6;
+      return record;
+    }
+
+    graveyardRecord(id) {
+      return this.graveyard.find(record => record.id === Number(id)) || null;
+    }
+
+    // 可选：每 N 天让活着的人恢复 1 条命（C.death.recoverDays=0 时关闭，保持严格累计）
+    recoverLives() {
+      const days = (C.death && C.death.recoverDays) || 0;
+      if (days <= 0) return;
+      const limit = (C.death.limit || 5);
+      for (const villager of this.villagers) {
+        if (!villager.deaths || villager.deaths <= 0 || villager.deaths >= limit) continue;
+        if (this.day - (villager.deathStamp || 0) < days) continue;
+        villager.deaths--;
+        villager.deathStamp = this.day;
+      }
+    }
+
+    // 用一颗生命之心把墓园里的人换回来：以原有的名字、外貌和职业回到村庄
+    reviveFromGraveyard(id, holder) {
+      const record = this.graveyardRecord(id);
+      if (!record) return { ok: false, reason: 'missing' };
+      const owner = holder || this.player;
+      if (!owner || typeof owner.itemCount !== 'function') return { ok: false, reason: 'holder' };
+      if (owner.itemCount('life_heart', false) < 1) return { ok: false, reason: 'heart' };
+      const spot = this.graveRespawnSpot(record);
+      if (!spot) return { ok: false, reason: 'spot' };
+      if (owner.consumeResource('life_heart', 1, true) !== 1) return { ok: false, reason: 'heart' };
+      const villager = this.addVillager(record.char, spot[0], spot[1], {});
+      villager.name = record.name;
+      if (record.appearance) villager.appearance = Object.assign({}, record.appearance);
+      if (record.gender) villager.gender = record.gender;
+      villager.age = Math.max(MIAO.CFG.family.adultAge, record.age || MIAO.CFG.family.adultAge);
+      if (record.profession && C.professions[record.profession]) villager.profession = record.profession;
+      const limit = (C.death.limit || 5);
+      const left = Math.max(0, limit - (C.death.reviveDeaths ?? 4));
+      villager.deaths = Math.min(limit - 1, left);
+      villager.state = 'idle';
+      villager.hp = Math.max(30, villager.maxHp * 0.6);
+      villager.hunger = Math.max(villager.hunger, 0.6);
+      villager.sanity = Math.max(villager.sanity, 0.7);
+      villager.mood = Math.max(villager.mood, 0.5);
+      const home = record.homeKey && this.houseAt(record.homeKey);
+      if (home && this.houseOccupancy(home.key) < (C.housingCapacity.house || 4)) villager.homeKey = home.key;
+      if (record.tribeId && this.tribes.some(tribe => tribe.id === record.tribeId)) villager.tribeId = record.tribeId;
+      if (record.spouseId) {
+        const spouse = this.villagers.find(other => other.id === record.spouseId && other.spouseId === 0);
+        if (spouse) { spouse.spouseId = villager.id; villager.spouseId = spouse.id; }
+      }
+      const index = this.graveyard.indexOf(record);
+      if (index >= 0) this.graveyard.splice(index, 1);
+      this.addEffect('burst', [spot[0] + 0.5, spot[1] + 0.5], [spot[0] + 0.5, spot[1] + 0.5], '#ff9fc4', '', 1.1);
+      this.msg = `生命之心亮起，${record.name}回到了村庄（还剩 ${limit - villager.deaths} 次机会）`;
+      this.msgT = 6;
+      return { ok: true, villager };
+    }
+
+    graveRespawnSpot(record) {
+      const center = record && Array.isArray(record.pos) ? record.pos : [this.w / 2, this.h / 2];
+      const cx = Math.floor(center[0]), cy = Math.floor(center[1]);
+      const free = (x, y) => this.passable(x, y) && !this.objects.get(x + ',' + y) &&
+        !this.villagers.some(v => v.cell()[0] === x && v.cell()[1] === y);
+      if (free(cx, cy)) return [cx, cy];
+      for (let radius = 1; radius <= 12; radius++) {
+        for (let dy = -radius; dy <= radius; dy++) for (let dx = -radius; dx <= radius; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== radius) continue;
+          const x = cx + dx, y = cy + dy;
+          if (this.inside(x, y) && free(x, y)) return [x, y];
+        }
+      }
+      const anchor = this.nearest(['house', 'camp', 'firepit'], [cx, cy], 60);
+      if (anchor) {
+        for (let radius = 1; radius <= 8; radius++) {
+          for (let dy = -radius; dy <= radius; dy++) for (let dx = -radius; dx <= radius; dx++) {
+            const x = anchor[0] + dx, y = anchor[1] + dy;
+            if (this.inside(x, y) && free(x, y)) return [x, y];
+          }
+        }
+      }
+      return null;
+    }
+
+    // 击杀怪物时有概率掉出生命之心，只有它能把彻底死亡的居民换回来
+    rollLifeHeart(monster, killer) {
+      if (!monster || !Array.isArray(monster.pos)) return null;
+      const cfg = C.death || {};
+      const type = C.monsterTypes[monster.kind] || {};
+      const elite = !!(type.elite || type.boss || type.ghost);
+      const chance = elite ? (cfg.eliteChance || 0.34) : (cfg.heartChance || 0.14);
+      if (killer && killer.isPlayer && killer.itemCount('life_heart', false) >= (cfg.heartCap || 9)) return null;
+      if (this.rng() >= chance) return null;
+      const owner = killer && killer.isPlayer ? killer.id : 0;
+      this.addEffect('burst', monster.pos, monster.pos, '#ff9fc4', '生命之心', 1.1);
+      return this.dropLoot(monster.pos, 'life_heart', 1, owner);
+    }
+
     setTerrain(x, y, v) {
       const chunk = this.chunkAt(x, y);
       if (!chunk || ![0, 1, 2, 3, 4].includes(v)) return false;
@@ -15611,6 +15807,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       this.damageFlash = Math.max(0, this.damageFlash - dt * 1.8);
       const previousDay = this.day;
       this.day = 1 + Math.floor(this.t / this.dayLen);
+      if (this.day !== previousDay) this.recoverLives();
       if (this.msgT > 0) this.msgT -= dt;
       this.expandCd -= dt;
       if (this.expandCd <= 0) {
@@ -15761,10 +15958,13 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       return spawned;
     }
 
-    noteMonsterDefeated(monster) {
+    noteMonsterDefeated(monster, killer) {
       if (monster && monster.horde && this.horde.nightDay === this.day) this.horde.defeated++;
+      if (!monster) return;
       // 怪物被击退后留下尸体，放置太久会腐烂成毒尸。
-      if (monster && Array.isArray(monster.pos)) this.spawnCorpse(monster.pos, monster.kind);
+      if (Array.isArray(monster.pos)) this.spawnCorpse(monster.pos, monster.kind);
+      // 同时按概率掉出生命之心
+      this.rollLifeHeart(monster, killer);
     }
 
     spawnMonsterAt(kind, x, y, options) {
@@ -15996,7 +16196,14 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
         seed: this.seed, size: [this.w, this.h], origin: [this.originX, this.originY], t: this.t, day: this.day,
         season: this.season, weather: this.weather, weatherState: this.weatherState ? Object.assign({}, this.weatherState) : null,
         expansions: this.expansions, nextAnimalId: this.nextAnimalId, nextPetId: this.nextPetId || 1, nextGroundItemId: this.nextGroundItemId,
-        corpses: this.corpses.map(corpse => ({ id: corpse.id, pos: corpse.pos.slice(), age: corpse.age, toxic: !!corpse.toxic, source: corpse.source })), nextCorpseId: this.nextCorpseId, nextPartyId: this.nextPartyId, nextVillagerId: this.nextVillagerId, nextMessageId: this.nextMessageId || 1, eventsDone: Object.assign({}, this.eventsDone), achievements: Object.assign({}, this.achievements), storySeen: Object.assign({}, this.storySeen), conflictCd: this.conflictCd || 0,
+        corpses: this.corpses.map(corpse => ({ id: corpse.id, pos: corpse.pos.slice(), age: corpse.age, toxic: !!corpse.toxic, source: corpse.source })),
+        graveyard: this.graveyard.map(record => ({
+          id: record.id, name: record.name, char: record.char, gender: record.gender, age: record.age,
+          profession: record.profession, deaths: record.deaths, cause: record.cause, day: record.day,
+          pos: record.pos.slice(), homeKey: record.homeKey, spouseId: record.spouseId || 0,
+          tribeId: record.tribeId || 0, appearance: record.appearance ? Object.assign({}, record.appearance) : null,
+        })), nextGraveId: this.nextGraveId,
+        nextCorpseId: this.nextCorpseId, nextPartyId: this.nextPartyId, nextVillagerId: this.nextVillagerId, nextMessageId: this.nextMessageId || 1, eventsDone: Object.assign({}, this.eventsDone), achievements: Object.assign({}, this.achievements), storySeen: Object.assign({}, this.storySeen), conflictCd: this.conflictCd || 0,
         chunks: includeChunks ? this.serializeChunks() : [], loadedChunkKeys: [...this.loadedChunkKeys],
         stock: Object.assign({}, this.stock), armory: Object.assign({}, this.armory),
         houses: this.houses, algo: this.algo, met: this.met, meetingT: this.meetingT || 0,
@@ -16212,6 +16419,29 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
           gasCd: 0, source: String(corpse.source || 'unknown').slice(0, 24), t: this.t,
         }));
       this.nextCorpseId = Math.max(Number(data.nextCorpseId) || 1, ...this.corpses.map(corpse => corpse.id + 1));
+      this.graveyard = (Array.isArray(data.graveyard) ? data.graveyard : [])
+        .filter(record => record && record.char && Array.isArray(record.pos) && record.pos.length === 2 && record.pos.every(Number.isFinite))
+        .slice(-((C.death && C.death.graveLimit) || 40))
+        .map(record => ({
+          id: Math.max(1, Number(record.id) || 0),
+          villagerId: 0,
+          name: String(record.name || '无名者').slice(0, 24),
+          char: String(record.char),
+          gender: record.gender === 'female' ? 'female' : 'male',
+          age: Math.max(0, Number(record.age) || 0),
+          profession: C.professions[record.profession] ? record.profession : 'laborer',
+          deaths: Math.max(1, Math.min((C.death && C.death.limit) || 5, Number(record.deaths) || 5)),
+          cause: String(record.cause || 'unknown').slice(0, 24),
+          day: Math.max(0, Number(record.day) || 0),
+          t: this.t,
+          pos: record.pos.slice(),
+          homeKey: String(record.homeKey || '').slice(0, 24),
+          spouseId: Math.max(0, Number(record.spouseId) || 0),
+          tribeId: Math.max(0, Number(record.tribeId) || 0),
+          appearance: record.appearance && typeof record.appearance === 'object' ? Object.assign({}, record.appearance) : null,
+        }));
+      this.nextGraveId = Math.max(Number(data.nextGraveId) || 1,
+        ...this.graveyard.map(record => record.id + 1), 1);
       this.stats = {
         destroyed: Math.max(0, Number(data.stats && data.stats.destroyed) || 0),
         repaired: Math.max(0, Number(data.stats && data.stats.repaired) || 0),
@@ -20836,7 +21066,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
   }
 
   function drawGroundLoot(ctx, item, sx, sy, zoom, t) {
-    const colors = { wood: '#ad7749', stone: '#a5aaa5', iron: '#c2ccd0', copper: '#d18c56', crystal: '#82e2dd', coin: '#f5cd62', steel: '#91a6b3', hide: '#b9855b', meat: '#cf7162', energy_cell: '#78e4b6', arrow: '#c9a56b' };
+    const colors = { wood: '#ad7749', stone: '#a5aaa5', iron: '#c2ccd0', copper: '#d18c56', crystal: '#82e2dd', coin: '#f5cd62', steel: '#91a6b3', hide: '#b9855b', meat: '#cf7162', energy_cell: '#78e4b6', arrow: '#c9a56b', life_heart: '#ff9fc4' };
     const color = colors[item.kind] || '#f0d28a';
     ctx.save();
     ctx.globalAlpha = 0.8 + Math.sin(t * 4 + item.id) * 0.12;
@@ -20856,6 +21086,17 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     } else if (item.kind === 'arrow') {
       ctx.fillRect(sx - 6, sy - 5, 13, 2); ctx.fillStyle = '#dce4dd';
       poly(ctx, [[sx + 8, sy - 6], [sx + 12, sy - 4], [sx + 8, sy - 2]], '#dce4dd');
+    } else if (item.kind === 'life_heart') {
+      const beat = 1 + Math.sin(t * 7 + item.id) * 0.09;
+      ctx.save();
+      ctx.translate(sx, sy - 9);
+      ctx.scale(beat, beat);
+      ctx.fillStyle = '#ff9fc4';
+      ctx.fillRect(-6, -4, 5, 4); ctx.fillRect(1, -4, 5, 4);
+      ctx.fillRect(-7, -1, 14, 4); ctx.fillRect(-5, 3, 10, 2); ctx.fillRect(-3, 5, 6, 2);
+      ctx.fillStyle = '#ffe1ec';
+      ctx.fillRect(-5, -3, 2, 2); ctx.fillRect(2, -3, 2, 2);
+      ctx.restore();
     } else {
       ctx.fillRect(sx - 7, sy - 11, 14, 9); ctx.fillStyle = 'rgba(255,255,255,0.28)'; ctx.fillRect(sx - 5, sy - 9, 10, 2);
       ctx.fillStyle = color; ctx.fillRect(sx - 4, sy - 13, 8, 3);
@@ -21290,7 +21531,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     }
 
     statusBadges(villager) {
-      const kinds = { 跌倒: 'danger', 爬起: 'danger', 奔跑: 'moving', 行走: 'moving', 怀孕: 'pregnancy', 待产: 'pregnancy', 被照顾: 'care', 照顾他人: 'care', 恐惧: 'danger', 不安: 'pregnancy', 长者: 'life', 婴儿: 'life', 儿童: 'life' };
+      const kinds = { 跌倒: 'danger', 爬起: 'danger', 奔跑: 'moving', 行走: 'moving', 怀孕: 'pregnancy', 待产: 'pregnancy', 被照顾: 'care', 照顾他人: 'care', 恐惧: 'danger', 不安: 'pregnancy', 长者: 'life', 婴儿: 'life', 儿童: 'life', 命悬一线: 'danger', 命数将尽: 'danger' };
       return villager.statusLabels().map(label =>
         `<span class="status-chip ${kinds[label] || 'calm'}">${label}</span>`).join('');
     }
@@ -21358,6 +21599,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
         const name = C.resourceCN[kind] || kind;
         const usable = item && ['food', 'medicine', 'capsule'].includes(item.type);
         const effect = item ? item.type === 'capsule' ? ' · 驯服附近目标' : item.type === 'contract' ? ' · 签订契约材料' :
+          item.type === 'relic' ? ' · 在墓园复苏居民' :
           ` · ${item.type === 'food' ? '饱食+' : '治疗+'}${Math.round((item.type === 'food' ? item.hunger : item.hp) * 100)}%` : '';
         return usable
           ? `<button type="button" data-act="player_use:${escapeHtml(kind)}" title="点击使用${escapeHtml(name)}"><span>${escapeHtml(name)}</span><b>×${amount}</b><small>${effect}</small></button>`
@@ -21680,12 +21922,27 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
               <span>SAN<i class="vital sanity" style="width:${Math.round(v.sanity * 100)}%"></i></span>
               <span>情绪<i class="vital mood" style="width:${Math.round(v.mood * 100)}%"></i></span>
             </div>
-            <div class="villager-meta"><span style="color:${profession.color}">${escapeHtml(profession.name)}</span> · ${gender} · ${escapeHtml(tribeText)}${location ? ' · ' + location : ''} · 背包 ${carried}${bagText}${homeText}${businessText}${escapeHtml(exileText)} · 惩罚 ${(v.penalties || 0).toFixed(2)} · 疲劳 ${Math.round(v.fatigue * 100)}% · ${v.moodLabel()} · 力量 ${Math.round(v.strength)}${escapeHtml(familyDetail + damageText + medicalText)}</div>
+            <div class="villager-meta"><span style="color:${profession.color}">${escapeHtml(profession.name)}</span> · ${gender} · ${escapeHtml(tribeText)}${location ? ' · ' + location : ''} · 背包 ${carried}${bagText}${homeText}${businessText}${escapeHtml(exileText)} · 惩罚 ${(v.penalties || 0).toFixed(2)} · 疲劳 ${Math.round(v.fatigue * 100)}% · ${v.moodLabel()} · 力量 ${Math.round(v.strength)} · 命 ${Math.max(0, C.death.limit - (v.deaths || 0))}/${C.death.limit}${escapeHtml(familyDetail + damageText + medicalText)}</div>
             ${diseaseText ? `<div class="villager-goal">${icon('plus')}<span style="color:#d96f79">${escapeHtml(diseaseText)}</span></div>` : ''}
             ${goalText ? `<div class="villager-goal">${icon('compass')}<span>${escapeHtml(goalText.replace(' · ', ''))}</span></div>` : ''}
             ${rewardText ? `<div class="villager-reward${v.lastReward < 0 ? ' negative' : ''}">${escapeHtml(rewardText.replace(' · ', ''))}${v.lastRewardReason ? ' · ' + escapeHtml(v.lastRewardReason) : ''}</div>` : ''}
           </div>`;
         }).join('');
+        const graves = world.graveyard || [];
+        const hearts = world.player ? world.player.itemCount('life_heart', false) : 0;
+        const causeLabels = { old_age: '寿终', npc_violence: '械斗', monster: '怪物袭击' };
+        const graveHtml = graves.length ? `
+          <div class="panel-title section">墓园 · 生命之心 ${hearts}</div>
+          ${graves.slice().reverse().map(record => {
+            const job = C.professions[record.profession] || C.professions.laborer;
+            return `<div class="grave-card">
+              <div class="grave-head"><b>${escapeHtml(record.name)}</b><span>第 ${record.deaths} 次倒下 · 第 ${Math.max(1, Math.round(record.day))} 天</span></div>
+              <div class="grave-meta" style="color:${job.color}">${escapeHtml(job.name)} · ${MIAO.identity.genderLabel(record.gender)} · 死因 ${escapeHtml(causeLabels[record.cause] || '意外')}${record.homeKey ? ` · 原住处 ${escapeHtml(record.homeKey)}` : ''}</div>
+              <button type="button" data-act="grave_revive:${record.id}" ${hearts > 0 && world.playerActive ? '' : 'disabled'}>生命之心复苏 <small>消耗 1 颗 · 现有 ${hearts}</small></button>
+            </div>`;
+          }).join('')}
+          <div class="tiny">居民第 ${C.death.limit} 次倒下就彻底死亡，只有击杀怪物掉落的生命之心能把他们换回来；复苏后剩下 ${C.death.reviveDeaths} 次机会。</div>` : '';
+        goalsHtml += graveHtml;
         goalsHtml += `
           <div class="panel-title section">世界 / 队伍</div>
           <div><span>无限区块</span><span>${world.chunks.size} 块 · ${world.loadedCells()} 格</span></div>
@@ -22906,6 +23163,19 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
           (villager.exileRadiusBonus !== undefined && (!Number.isInteger(villager.exileRadiusBonus) || villager.exileRadiusBonus < 0 || villager.exileRadiusBonus > 16)) ||
           (villager.crimes !== undefined && (!Number.isInteger(villager.crimes) || villager.crimes < 0 || villager.crimes > 999)) ||
           (villager.exiled && (villager.tribeId || villager.homeKey)))) throw new Error('存档逐出状态无效');
+    }
+    // 墓园：命数用尽的居民记录，旧存档没有这个字段
+    if (data.graveyard !== undefined) {
+      const limit = (MIAO.CFG.death && MIAO.CFG.death.limit) || 5;
+      const cap = (MIAO.CFG.death && MIAO.CFG.death.graveLimit) || 40;
+      if (!Array.isArray(data.graveyard) || data.graveyard.length > cap) throw new Error('存档墓园数据无效');
+      for (const record of data.graveyard) {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('存档墓园数据无效');
+        if (typeof record.name !== 'string' || !record.name.length || record.name.length > 24) throw new Error('存档墓园姓名无效');
+        if (typeof record.char !== 'string' || !(MIAO.CFG.charFolders || {})[record.char]) throw new Error('存档墓园角色无效');
+        if (!Array.isArray(record.pos) || record.pos.length !== 2 || !record.pos.every(Number.isFinite)) throw new Error('存档墓园坐标无效');
+        if (!Number.isInteger(record.deaths) || record.deaths < 1 || record.deaths > limit) throw new Error('存档墓园命数无效');
+      }
     }
     const animals = data.animals;
     if (!Array.isArray(animals) || animals.length > 512) throw new Error('存档动物数据无效');
@@ -24619,6 +24889,17 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     return false;
   }
 
+  // 墓园：花 1 颗生命之心把彻底死亡的居民换回来
+  function handleGraveRevive(act) {
+    const world = state.world;
+    const revived = world.reviveFromGraveyard(Number(act.slice(13)), world.player);
+    notify(revived.ok
+      ? `生命之心亮起，${revived.villager.name}回到了村庄（还剩 ${(C.death.limit || 5) - revived.villager.deaths} 次机会）`
+      : ({ heart: '需要 1 颗生命之心：击杀怪物才有机会掉落', missing: '墓园里已经没有这个人', spot: '附近没有可以站的位置' })[revived.reason] || '无法复苏', 3.2);
+    state.lastHud = 0;
+    return true;
+  }
+
   function defaultHint() {
     if (!state.world) return '默认观战经营 · 点击“进入冒险”显示玩家 · WASD 移动镜头 · 点击居民临时控制';
     const controlled = state.controlledVillager;
@@ -24703,6 +24984,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       if (act.startsWith('pet_upgrade:')) { MIAO.network.command('pet_upgrade', Number(act.slice(12))); return; }
       if (act.startsWith('pet_unbind:')) { MIAO.network.command('pet_unbind', Number(act.slice(11))); return; }
       if (act.startsWith('pet_feed:')) { MIAO.network.command('pet_feed', Number(act.slice(9))); return; }
+      if (act.startsWith('grave_revive:')) { MIAO.network.command('grave_revive', Number(act.slice(13))); return; }
       if (act.startsWith('player_use:')) {
         const kind = act.slice(11);
         MIAO.network.command(C.consumables[kind]?.type === 'capsule' ? 'tame' : 'use', kind);
@@ -24727,7 +25009,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     }
     if ((act.startsWith('player_craft:') || act.startsWith('player_ammo:') || act.startsWith('player_equip:') ||
         act.startsWith('player_use:') || act === 'player_tame' || act.startsWith('player_tame_craft:') ||
-        act.startsWith('player_contract_craft:') || act.startsWith('pet_')) && !world.playerActive) {
+        act.startsWith('player_contract_craft:') || act.startsWith('pet_') || act.startsWith('grave_revive:')) && !world.playerActive) {
       notify('观战模式：请先点击“进入冒险”', 2);
       return;
     }
@@ -24765,6 +25047,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       return;
     }
     if (act.startsWith('pet_')) return handlePetAction(act);
+    if (act.startsWith('grave_revive:')) return handleGraveRevive(act);
     if (act.startsWith('player_use:')) {
       const kind = act.slice(11);
       const item = C.consumables[kind];
