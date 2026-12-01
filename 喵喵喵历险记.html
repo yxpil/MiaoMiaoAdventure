@@ -1355,7 +1355,7 @@ MIAO.CFG = {
     house: { wood: 4, stone: 2 }, wall: { stone: 2 }, gate: { wood: 3, stone: 2 },
     turret: { wood: 2, stone: 3, iron: 2 }, bench: { wood: 2 }, furnace: { stone: 3 },
     ballista: { wood: 5, stone: 4, iron: 3 }, cannon: { iron: 5, stone: 6, wood: 3 },
-    tesla: { copper: 4, crystal: 3, iron: 3, wood: 2 }, radar: { wood: 5, stone: 4, iron: 4, copper: 2, crystal: 2 }, radio: { wood: 6, stone: 3, iron: 3, copper: 3, crystal: 1 }, armory: { wood: 6, stone: 4, iron: 2 },
+    tesla: { copper: 4, crystal: 3, iron: 3, wood: 2 }, radar: { wood: 5, stone: 4, iron: 4, copper: 2, crystal: 2 }, radio: { wood: 6, stone: 3, iron: 3, copper: 3, crystal: 1 }, armory: { wood: 6, stone: 5 },
     chest: { wood: 2 }, camp: { wood: 1 }, lantern: { stone: 2 }, well: { stone: 3 },
     coop: { wood: 3 }, market: { wood: 4, stone: 2 }, rack: { wood: 2 }, bed: { wood: 2 },
     trap: { wood: 2, stone: 1 }, fence: { wood: 1 }, fence_gate: { wood: 2 }, pen: { wood: 3 }, feed_trough: { wood: 2 },
@@ -6275,11 +6275,14 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
 
   function goalScore(villager, action) {
     const goal = villager.goal;
-    if (!goal) return 0;
-    if (goal.kind === 'ranch' && action === 'ranch') return 2.2;
-    if (goal.kind === 'ranch' && action === 'city') return 1.4;
-    if (goal.action === action) return 1.8;
-    if (goal.kind === 'resource' && action === 'city') return 1.4;
+    if (goal) {
+      if (goal.kind === 'ranch' && action === 'ranch') return 2.2;
+      if (goal.kind === 'ranch' && action === 'city') return 1.4;
+      if (goal.action === action) return 1.8;
+      if (goal.kind === 'resource' && action === 'city') return 1.4;
+    }
+    // 危机下更愿意先去造武器：让“村庄逐渐武装起来”真的能被看到
+    if (action === 'craft' && villager.atk < 5 && villager.armPressure && villager.armPressure() > 0.35) return 0.7;
     return 0;
   }
 
@@ -8481,6 +8484,12 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
 
     die(cause) {
       if (this.state === 'down' || this.state === 'gone') return;
+      // 没写明死因时自己判一下，墓园里才不会清一色“unknown”
+      if (!cause) {
+        if (this.nearestThreat(2.6)) cause = 'monster';
+        else if (this.hunger < 0.08) cause = 'starvation';
+        else cause = 'injury';
+      }
       const limit = (C.death && C.death.limit) || 5;
       this.deaths++;
       this.deathStamp = (this.world && this.world.day) || 0;
@@ -9664,9 +9673,14 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
         }
         case 'craft_shared': {
           const name = t.kind;
-          if (name && window.MIAO.systems.craftShared(w, this, name)) {
+          const result = name && window.MIAO.systems.craftShared(w, this, name);
+          if (result === true) {
             w.msg = `${this.name}在军械库造好了${name}`; w.msgT = 3;
             this.say('craft'); this.settleDecision(0.85, true);
+          } else if (result === 'need') {
+            // 缺料不等于失败：当场转头去备料，这条支路才不会永远冷着
+            this.settleDecision(0.35, true);
+            if (!this.gatherMissing(C.recipes[name], '军械库制造' + name)) this.settleDecision(-0.05, false);
           } else this.settleDecision(-0.1, false);
           break;
         }
@@ -10180,6 +10194,11 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       }
       if (MIAO.autonomy.guideRules(this)) return;
       if (this.pursueRanch()) return;
+      // 4.5 备战：村里不太平的时候，先把自己武装起来
+      if (w.mode === 'village' && this.atk < 5) {
+        const pressure = this.armPressure();
+        if (pressure > 0.25 && w.rng() < 0.3 + pressure * 0.55 && this.pursueArming()) return;
+      }
       const wantsHunt = this.profession === 'hunter' || this.itemCount('meat', false) < 2 ||
         this.hunger < 0.7 || w.rng() < 0.12;
       if (wantsHunt && this.pursueHunt()) return;
@@ -10419,6 +10438,47 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       return this.combatSquad(threat).length >= required;
     }
 
+    // 备战压力：怪物、怪物潮、夜间、刚被打过，以及“手里只有空手”本身都算压力
+    armPressure() {
+      const w = this.world;
+      let p = 0.1;
+      if (this.atk < 3) p += 0.2;
+      if (w.monsters.length) p += Math.min(0.45, w.monsters.length * 0.05);
+      if (w.horde && w.horde.active) p += 0.2;
+      if (w.night) p += 0.15;
+      if (this.nearestThreat(10)) p += 0.3;
+      if (this.hp < this.maxHp * 0.6) p += 0.15;
+      if (this.deaths > 0) p += Math.min(0.2, this.deaths * 0.05);
+      return Math.min(1, p);
+    }
+
+    // 危机下优先武装：先领军械库的存货，没有就自己打一把，再不行就替军械库备料
+    pursueArming() {
+      const w = this.world, S = window.MIAO.systems;
+      // 正打算活捉动物的村民要先做捕兽网，别跟它抢工作台
+      const prey = this.nearestPrey(10);
+      if (this.atk < 3 && prey && prey.type.trappable && S.availablePen(w, this.pos, 48)) return false;
+      const armory = w.nearest(['armory'], this.pos, 40, this.avoid);
+      if (armory) {
+        const upgrade = S.bestArmoryWeapon(w, this);
+        if (upgrade) return this.goto(armory, { type: 'equip', kind: upgrade });
+      }
+      const bench = w.nearest(['bench'], this.pos, 40, this.avoid);
+      if (bench) {
+        const recipe = S.bestRecipe(w, this);
+        if (recipe) return this.goto(bench, { type: 'craft', kind: recipe });
+      }
+      if (armory) {
+        const shared = S.armoryRecipe(w, this);
+        if (shared) {
+          const cost = C.recipes[shared];
+          if (!S.personalShortfall(this, cost).length) return this.goto(armory, { type: 'craft_shared', kind: shared });
+          if (this.gatherMissing(cost, '军械库制造' + shared)) return true;
+        }
+      }
+      return false;
+    }
+
     exploreTarget() {
       const w = this.world;
       const exiled = !!this.exiled;
@@ -10652,7 +10712,9 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       if (this.hunger < 0.92 && MIAO.systems.bestConsumable(this, 'food')) add('eat', cell);
       if (this.hp < this.maxHp && MIAO.systems.bestConsumable(this, 'medicine')) add('heal', cell);
       if ((this.itemCount('meat', false) > 0 || this.itemCount('fish', false) > 0 || this.itemCount('egg', false) > 0 || this.itemCount('food', false) >= 2) && MIAO.systems.consumableCount(this, 'food') < 18) target('cook', ['firepit', 'furnace']);
-      const recipe = w.countKind(['armory']) ? null : S.bestRecipe(w, this);
+      // 只有军械库里确实有更好的武器时才放弃自造；库空着照样自己打一把
+      const armoryUpgrade = w.countKind(['armory']) ? S.bestArmoryWeapon(w, this) : null;
+      const recipe = armoryUpgrade ? null : S.bestRecipe(w, this);
       if (recipe && this.tool !== '捕兽网') target('craft', ['bench']);
       const prey = this.nearestPrey(10);
       if (this.tool !== '捕兽网' && this.atk < 3 && prey && prey.type.trappable && S.availablePen(w, this.pos, 48)) {
@@ -10767,6 +10829,11 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
           this.plan = plan;
           if (this.pursuePlan()) return;
         }
+      }
+      // 备战：受到威胁时优先把自己武装起来
+      if (w.mode === 'village' && this.atk < 5) {
+        const pressure = this.armPressure();
+        if (pressure > 0.25 && w.rng() < 0.25 + pressure * 0.55 && this.pursueArming()) return;
       }
       const farm = this.farmTarget(30);
       const farmChance = 0.22 + this.brain.traits.industry * 0.35 +
@@ -12415,23 +12482,40 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     return true;
   }
 
+  // 军械库不囤的装备：捕兽网是抓动物的工具，拿去打架反而更弱
+  const ARMORY_SKIP = new Set(['捕兽网']);
+
+  // 军械库该造什么：只造“确实有人能因此变强”的武器，缺料时给出最省料的那个去备料
   function armoryRecipe(world, v) {
     if (world.countKind(['armory']) < 1) return null;
-    const adults = world.villagers.filter(other => MIAO.family.isAdult(other)).length;
-    let fallback = null;
+    const adults = world.villagers.filter(other => MIAO.family.isAdult(other));
+    if (!adults.length) return null;
+    let best = null, bestAtk = 0, cheapest = null, cheapestWeight = Infinity;
     for (const name in C.recipes) {
-      const equipped = world.villagers.filter(other => MIAO.family.isAdult(other) && other.atk >= atkOf(name)).length;
-      const target = Math.max(1, Math.ceil((adults - equipped) / 5));
-      if ((world.armory[name] || 0) >= target) continue;
-      if (!fallback) fallback = name;
-      if (canPay(world, v, C.recipes[name])) return name;
+      if (ARMORY_SKIP.has(name)) continue;
+      const atk = atkOf(name);
+      // 已经到这个攻击力的人不会因为这件武器变强，就不必为库存囤它
+      const wouldGain = adults.filter(other => other.atk < atk).length;
+      if (wouldGain < 1) continue;
+      const stock = world.armory[name] || 0;
+      const target = Math.max(1, Math.ceil(wouldGain / 5));
+      if (stock >= target) continue;
+      const cost = C.recipes[name];
+      const weight = Object.keys(cost).reduce((sum, k) => sum + cost[k], 0);
+      if (weight < cheapestWeight) { cheapestWeight = weight; cheapest = name; }
+      if (!canPay(world, v, cost)) continue;
+      if (atk > bestAtk) { bestAtk = atk; best = name; }
     }
-    return fallback;
+    // 有料就造最强的，没料就朝最省料的那件备料
+    return best || cheapest;
   }
 
+  // 返回 true 造好；'need' 材料不够（调用方应去备料，而不是判定失败放弃）；false 条件不满足
   function craftShared(world, v, name) {
     const cost = C.recipes[name];
-    if (!cost || world.countKind(['armory']) < 1 || (world.armory[name] || 0) >= 999 || !canPay(world, v, cost)) return false;
+    if (!cost || world.countKind(['armory']) < 1) return false;
+    if ((world.armory[name] || 0) >= 999) return false;
+    if (!canPay(world, v, cost)) return 'need';
     for (const k in cost) v.consumeResource(k, cost[k], true);
     world.armory[name] = (world.armory[name] || 0) + 1;
     return true;
@@ -12441,6 +12525,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     if (world.countKind(['armory']) < 1) return null;
     let best = null, bestAtk = v.atk;
     for (const name in C.recipes) {
+      if (ARMORY_SKIP.has(name)) continue;
       if ((world.armory[name] || 0) <= 0) continue;
       const atk = atkOf(name);
       if (atk > bestAtk) { bestAtk = atk; best = name; }
@@ -13252,8 +13337,9 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
     if (world.mode !== 'village' || (v.cityPlanRetryAt || 0) > world.t) return null;
     v.cityPlanRetryAt = world.t + 2;
     const deadline = performance.now() + 35;
-    const counts = {};
-    for (const o of world.objects.values()) counts[o.kind] = (counts[o.kind] || 0) + 1;
+    // 含已卸载区块的建筑普查，避免区块卸载后同一批建筑被反复重建
+    const counts = Object.assign({}, world.structureCounts ? world.structureCounts() : {});
+    if (!world.structureCounts) for (const o of world.objects.values()) counts[o.kind] = (counts[o.kind] || 0) + 1;
     for (const villager of world.villagers) {
       const plan = villager.plan;
       if (plan && !plan.type && plan.kind) counts[plan.kind] = (counts[plan.kind] || 0) + 1;
@@ -13279,6 +13365,12 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
         ['kitchen', 1], ['herbal_bench', 1], ['smithy', 1], ['tailor', 1], ['engineer_bench', 1], ['dock', 2],
         ['park', 1], ['ferris', 1], ['carousel', 1], ['fountain', 1], ['stage', 1],
       ];
+    }
+    // 村庄被围的时候，先把工作台和军械库排到最前面，让“武装自己”真的有地方开工
+    if (world.mode === 'village' && ((world.monsters && world.monsters.length >= 6) || (world.horde && world.horde.active))) {
+      const war = [['bench', 1], ['armory', 1], ['wall', 8], ['turret', 2]];
+      const warKinds = war.map(([kind]) => kind);
+      order = war.concat(order.filter(([kind]) => !warKinds.includes(kind)));
     }
     if (world.playMode === 'management') {
       order = order.concat([['house', 8], ['market', 3], ['park', 2], ['fountain', 1], ['stage', 1]]);
@@ -13307,8 +13399,8 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       ['park', 1], ['ferris', 1], ['carousel', 1], ['fountain', 1], ['stage', 1],
       ['turret', 3], ['ballista', 2], ['cannon', 1], ['tesla', 1], ['radar', 1], ['radio', 1], ['armory', 1],
     ];
-    const counts = {};
-    for (const object of world.objects.values()) counts[object.kind] = (counts[object.kind] || 0) + 1;
+    const counts = Object.assign({}, world.structureCounts ? world.structureCounts() : {});
+    if (!world.structureCounts) for (const object of world.objects.values()) counts[object.kind] = (counts[object.kind] || 0) + 1;
     for (const other of world.villagers) {
       if (other.plan && other.plan.kind) counts[other.plan.kind] = (counts[other.plan.kind] || 0) + 1;
     }
@@ -15676,6 +15768,28 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
       const set = kinds instanceof Set ? kinds : new Set(kinds);
       for (const o of this.objects.values()) if (set.has(o.kind)) n++;
       return n;
+    }
+
+    // 全图建筑普查：把已卸载区块（savedChunks）里的建筑也算进来，
+    // 否则区块一卸载，市政规划就以为“还没建”，同一样东西被反复重建。
+    // 每 1 秒世界时间最多重算一次，避免每个村民每次规划都全量扫描。
+    structureCounts() {
+      const at = this.t || 0;
+      if (this._structureCounts && at - this._structureCounts.at < 1) return this._structureCounts.counts;
+      const counts = {};
+      const tally = (kind) => { if (kind) counts[kind] = (counts[kind] || 0) + 1; };
+      for (const o of this.objects.values()) tally(o.kind);
+      for (const chunk of this.savedChunks.values()) {
+        const objects = chunk && chunk.objects;
+        if (!objects) continue;
+        for (const key in objects) tally(objects[key] && objects[key].kind);
+      }
+      this._structureCounts = { at, counts };
+      return counts;
+    }
+
+    countKindTotal(kind) {
+      return this.structureCounts()[kind] || 0;
     }
 
     houseCount() { return this.countKind(['house']); }
@@ -21930,7 +22044,7 @@ window.MIAO_WASM_BASE64='AGFzbQEAAAABXAtgAn9/AX9gA39/fwF/YAABfGAEf39/fwF/YAJ/fwB
         }).join('');
         const graves = world.graveyard || [];
         const hearts = world.player ? world.player.itemCount('life_heart', false) : 0;
-        const causeLabels = { old_age: '寿终', npc_violence: '械斗', monster: '怪物袭击' };
+        const causeLabels = { old_age: '寿终', npc_violence: '械斗', monster: '怪物袭击', starvation: '饥饿', injury: '伤重', unknown: '不明' };
         const graveHtml = graves.length ? `
           <div class="panel-title section">墓园 · 生命之心 ${hearts}</div>
           ${graves.slice().reverse().map(record => {
